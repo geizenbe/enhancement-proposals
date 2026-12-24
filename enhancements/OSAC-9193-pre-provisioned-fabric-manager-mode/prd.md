@@ -4,7 +4,7 @@
 |-------------|---------|
 | Author(s)   | Guy Eizenberg |
 | Jira        | OSAC-9193 |
-| Date        | 2026-12-23 |
+| Date        | 2026-12-24 |
 
 ## Problem Statement
 
@@ -58,6 +58,10 @@ network type and the standard OVN-Kubernetes Kubernetes manager.
   through the corresponding ExternalIPPool. VMs on externally
   accessible subnets are reachable from outside from the moment they
   boot — no ExternalIP attachment is required for the network path.
+- **The ExternalIPPool contains only paired addresses.** Every
+  ExternalIP allocated from the pool is a valid external address for
+  a specific VM. The ExternalIP address shown in OSAC IS the actual
+  external address for the paired VM.
 - **Tenant-created VirtualNetworks and Subnets work only when their CIDR
   matches a mapping entry.** A mismatch causes the resource to reach
   FAILED with a message stating the CIDR is not available in
@@ -66,14 +70,16 @@ network type and the standard OVN-Kubernetes Kubernetes manager.
   OSAC namespace, and can add capacity before tenants are blocked.
 - **The mapping can be updated after install.** Adding entries extends
   capacity immediately. Removing an entry that a tenant currently claims
-  is rejected with an error naming the claiming tenant.
-- **Released VPCs with external subnets enter a hold period.** When a
-  VirtualNetwork with externally accessible subnets is released, it
-  enters a hold period (default 14 days, configurable). During the
-  hold, the VPC cannot be claimed by new tenants. The admin removes
-  DNAT rules from the fabric during this period and can manually
-  release the hold early or extend it. After the hold expires, the VPC
-  returns to the available pool as internal-only.
+  is rejected: the next Fabric Manager task fails with an error naming
+  the claiming tenant.
+- **Released VPCs with external subnets enter a hold.** By default, the
+  hold requires the admin to confirm that DNAT rules are removed from
+  the fabric before releasing the VPC. The cloud provider can
+  optionally configure a timer-based hold (default 14 days) for lab or
+  trusted environments. The hold applies to both DNAT pairings and
+  the VPC's SNAT binding — neither is available to the next tenant
+  until the hold is released. After the hold, the VPC returns to the
+  available pool as internal-only.
 - **CIDR visibility is configurable.** The cloud provider admin can
   optionally configure whether tenant-facing error messages include the
   list of available CIDRs (a per-deployment setting in the mapping).
@@ -117,9 +123,10 @@ network type and the standard OVN-Kubernetes Kubernetes manager.
 - As a Cloud Infrastructure Admin, I want the system to reject removal
   of a mapping entry that a tenant currently claims with an error
   naming the tenant, so that live tenants are not silently broken.
-- As a Cloud Infrastructure Admin, I want released VPCs with external
-  subnets to enter a hold period, so that a new tenant cannot inherit
-  the previous tenant's DNAT exposure.
+- As a Cloud Infrastructure Admin, I want the hold to require my
+  confirmation that DNAT rules are removed from the fabric before the
+  VPC is released, so that the next tenant cannot inherit external
+  exposure.
 
 ### Tenant Admin
 
@@ -166,13 +173,14 @@ egress. Creating a NATGateway succeeds and records the pre-provisioned
 SNAT address. Deleting a NATGateway has no effect on outbound traffic
 (the fabric owns the SNAT rule).
 
-The admin manages SNAT addresses in a separate pool from ExternalIP
-addresses, so egress capacity does not consume inbound capacity. Default
-networking allocates an ExternalIP from a small placeholder pool; the
-actual egress address is the VPC's pre-provisioned SNAT address, which
-the admin communicates to tenants. When a VPC is released, its SNAT
-address moves to the next claiming tenant along with any external
-allowlists that trusted it.
+The admin designates a small placeholder pool for default networking
+in the mapping. ExternalIPs allocated from this pool carry no traffic;
+the actual egress address is the VPC's pre-provisioned SNAT address,
+which the admin communicates to tenants. The admin manages SNAT
+addresses in a separate pool from ExternalIP addresses, so egress
+capacity does not consume inbound capacity. When a VPC is released,
+its SNAT binding is held along with its DNAT pairings until the hold
+is released.
 
 ### ExternalIPAttachment
 
@@ -181,21 +189,33 @@ the moment they boot — the fabric's pre-provisioned DNAT rules are
 always active. No ExternalIP attachment is required for the network
 path.
 
-ExternalIP attachment is a no-op on the fabric: it creates an OSAC
-association that reflects the VM's actual external address (from the
-declared 1:1 pairing). Any ExternalIP from the pool can be attached;
-the attachment result names the VM's actual external address. Detaching
-removes the OSAC association but does not affect the network path —
-the VM remains reachable.
+The ExternalIPPool contains only the external addresses from the
+declared 1:1 pairings. Every allocated ExternalIP IS the actual
+external address for a specific VM. ExternalIP attachment is a no-op
+on the fabric: it creates an OSAC association that reflects the VM's
+actual external address. Any ExternalIP from the pool can be attached;
+the attachment result names the VM's actual external address.
+Detaching removes the OSAC association but does not affect the
+network path — the VM remains reachable.
 
 When a VirtualNetwork with externally accessible subnets is released,
-it enters a hold period (default 14 days, configurable). During the
-hold, the VPC cannot be claimed by new tenants. The admin removes
-DNAT rules from the fabric during this period and can manually release
-the hold early or extend it. After the hold expires, the VPC returns
-to the available pool as internal-only.
+it enters a hold. By default, the hold requires the admin to confirm
+that DNAT rules are removed from the fabric before releasing the VPC.
+The cloud provider can optionally configure a timer-based hold (default
+14 days) for lab or trusted environments. The hold applies to both
+DNAT pairings and the VPC's SNAT binding. After the hold, the VPC
+returns to the available pool as internal-only.
 
-### Fabric-state correctness
+### Fabric-state correctness and mapping authority
+
+External accessibility is determined by the mapping declaration, not by
+the fabric's live state. The system reflects the mapping; it does not
+verify the fabric. To disable external access for a subnet, the admin
+must update the mapping (set external to false) AND remove the DNAT
+rules from the fabric. Until the mapping is updated, OSAC continues
+to show the subnet as externally accessible even if the fabric's DNAT
+rules have been removed. The provider owns keeping the mapping and
+the fabric in sync.
 
 The system does not verify that the fabric actually matches the mapping.
 A typo in a VNI, a missing route-target export, or a VRF not extended
@@ -221,6 +241,5 @@ ensuring the mapping matches the deployed fabric before tenants onboard.
   standard OVN-Kubernetes manager for the `evpn` network type.
 - **Post-install mapping updates:** the mapping is deployed as Helm
   values and extended via a ConfigMap in the OSAC namespace. The
-  mapping-update guard (rejecting removal of claimed entries) is
-  enforced by the Fabric Manager at task-execution time. The admin
-  queries mapping state via kubectl.
+  mapping-update guard is enforced by the Fabric Manager at
+  task-execution time. The admin queries mapping state via kubectl.
